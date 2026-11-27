@@ -1147,6 +1147,13 @@ def _reconcile_conn(
     for r in old_rows:
         old_by_key.setdefault(r["seq_key"], r)
 
+    # 以 plan 的 assignments 为权威工作副本：生效后要把“当次答案编号”
+    # 回写到同一份结构里，并原样存进更正单与快照表。
+    plan_items_by_key: dict[str, dict[str, Any]] = {}
+    for item in plan["assignments"]:
+        if item["blocks"]:
+            plan_items_by_key.setdefault(seq_key(item["blocks"]), item)
+
     matched: set[str] = set()
 
     # 1) 先作废未被完整继承的旧答案（连同领题号、有效评分）
@@ -1165,15 +1172,17 @@ def _reconcile_conn(
                 correction_id,
             )
 
-    # 2) upsert 卷 + 迁移保留答案 / 新建待评答案
+    # 2) upsert 卷 + 迁移保留答案 / 新建待评答案，并把实际编号写回方案项
     for a in norm:
         pno, blocks, key = a["paper_no"], a["blocks"], a["key"]
         conn.execute(
             "INSERT OR IGNORE INTO paper(paper_no, created_at) VALUES (?, ?)",
             (pno, ts),
         )
+        item = plan_items_by_key.get(key)
         if not blocks:
-            a["answer_id"] = None
+            if item is not None:
+                item["answer_id"] = None  # 空卷：当次没有答案编号
             continue
 
         old = old_by_key.get(key)
@@ -1182,7 +1191,9 @@ def _reconcile_conn(
                 "UPDATE answer SET current_paper_no=? WHERE id=?",
                 (pno, old["id"]),
             )
-            a["answer_id"] = old["id"]
+            if item is not None:
+                # 原样保留（含换卷）：沿用原答案编号
+                item["answer_id"] = old["id"]
         else:
             aid = _new_answer_id()
             conn.execute(
@@ -1200,7 +1211,9 @@ def _reconcile_conn(
                     ts,
                 ),
             )
-            a["answer_id"] = aid
+            if item is not None:
+                # 拆拼/调序新生成：记录实际编号
+                item["answer_id"] = aid
 
     # 3) 重建当前归卷表（每块恰好一行）
     conn.execute("DELETE FROM paper_block")
@@ -1210,6 +1223,26 @@ def _reconcile_conn(
                 "INSERT INTO paper_block(paper_no, block_no, position) VALUES (?, ?, ?)",
                 (a["paper_no"], bn, pos),
             )
+
+    # 4) 落“当次生效答案编号”快照：之后答案换卷/作废/同块重拼都不改旧单
+    for pos, item in enumerate(plan["assignments"]):
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO correction_answer
+                (correction_id, paper_no, position, answer_id,
+                 seq_key, disposition, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                correction_id,
+                item["paper_no"],
+                pos,
+                item.get("answer_id"),
+                seq_key(item["blocks"]),
+                item["disposition"],
+                ts,
+            ),
+        )
 
     plan["applied_at"] = ts
     return plan
@@ -1277,7 +1310,7 @@ def stage_correction(db: Database, raw: Any) -> dict[str, Any]:
         return payload
 
 
-def _correction_row_to_dict(row) -> dict[str, Any]:
+def _correction_row_to_dict(conn, row) -> dict[str, Any]:
     data = {
         "correction_id": row["id"],
         "status": row["status"],
@@ -1287,6 +1320,37 @@ def _correction_row_to_dict(row) -> dict[str, Any]:
     }
     if row["plan_json"]:
         data["plan"] = json.loads(row["plan_json"])
+
+    # 已生效单：用“当次生效答案编号”快照覆盖方案里的 answer_id。
+    # 快照在生效事务内固化，答案事后换卷/作废/同块重拼都不影响旧单；
+    # 旧库的快照由启动迁移按 answer.born_correction_id 补建。
+    if row["status"] == "applied":
+        snap_rows = conn.execute(
+            """
+            SELECT paper_no, answer_id, seq_key, disposition
+            FROM correction_answer
+            WHERE correction_id=?
+            ORDER BY position
+            """,
+            (row["id"],),
+        ).fetchall()
+        if snap_rows:
+            snap_by_paper = {r["paper_no"]: r for r in snap_rows}
+            plan = data.get("plan")
+            if plan is not None:
+                for item in plan.get("assignments", []):
+                    snap = snap_by_paper.get(item["paper_no"])
+                    if snap is not None:
+                        item["answer_id"] = snap["answer_id"]
+            data["effective_answers"] = [
+                {
+                    "paper_no": r["paper_no"],
+                    "answer_id": r["answer_id"],
+                    "seq_key": r["seq_key"],
+                    "disposition": r["disposition"],
+                }
+                for r in snap_rows
+            ]
     return data
 
 
@@ -1299,7 +1363,7 @@ def get_correction(db: Database, correction_id: int) -> dict[str, Any]:
             raise ServiceError(
                 404, "CORRECTION_NOT_FOUND", f"找不到更正单 {correction_id}"
             )
-        return _correction_row_to_dict(row)
+        return _correction_row_to_dict(conn, row)
 
 
 def list_corrections(db: Database) -> list[dict[str, Any]]:
@@ -1307,7 +1371,7 @@ def list_corrections(db: Database) -> list[dict[str, Any]]:
         rows = conn.execute(
             "SELECT * FROM correction ORDER BY id DESC"
         ).fetchall()
-        return [_correction_row_to_dict(r) for r in rows]
+        return [_correction_row_to_dict(conn, r) for r in rows]
 
 
 def apply_staged_correction(db: Database, correction_id: int) -> dict[str, Any]:
@@ -1321,7 +1385,10 @@ def apply_staged_correction(db: Database, correction_id: int) -> dict[str, Any]:
                 404, "CORRECTION_NOT_FOUND", f"找不到更正单 {correction_id}"
             )
         if row["status"] == "applied":
-            return json.loads(row["plan_json"]) if row["plan_json"] else {"status": "applied"}
+            # 幂等重试：返回与首次生效完全一致的当次编号（来自固化快照）
+            return _correction_row_to_dict(conn, row).get("plan") or {
+                "status": "applied"
+            }
         if row["status"] == "cancelled":
             raise ServiceError(
                 409,

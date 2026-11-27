@@ -7,11 +7,17 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
+
+
+def _seq_key_of(blocks: list[str]) -> str:
+    """与 service.seq_key 保持一致的严格有序序列规范键。"""
+    return json.dumps(list(blocks), ensure_ascii=False, separators=(",", ":"))
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS question (
@@ -100,6 +106,23 @@ CREATE TABLE IF NOT EXISTS correction (
     created_at   TEXT NOT NULL,
     applied_at   TEXT
 );
+
+-- 每次更正“生效那一刻”的答案编号快照：
+-- 新拼出的答案记实际编号，原样保留的答案记原编号，空卷为 NULL。
+-- 快照在生效事务内落库，之后答案换卷/作废/同块再拼新都不改写旧单，
+-- 因此旧更正单永远指向当次生效时的答案身份。
+CREATE TABLE IF NOT EXISTS correction_answer (
+    correction_id  INTEGER NOT NULL REFERENCES correction(id),
+    paper_no       TEXT NOT NULL,
+    position       INTEGER NOT NULL,
+    answer_id      TEXT,
+    seq_key        TEXT NOT NULL,
+    disposition    TEXT NOT NULL,
+    created_at     TEXT NOT NULL,
+    PRIMARY KEY (correction_id, paper_no)
+);
+CREATE INDEX IF NOT EXISTS idx_correction_answer_answer
+    ON correction_answer(answer_id);
 """
 
 
@@ -135,6 +158,7 @@ class Database:
             try:
                 conn.executescript(SCHEMA)
                 self._migrate(conn)
+                self._backfill_correction_answers(conn)
             finally:
                 conn.close()
 
@@ -151,6 +175,72 @@ class Database:
             for name, decl in cols:
                 if name not in present:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+
+    @staticmethod
+    def _backfill_correction_answers(conn: sqlite3.Connection) -> None:
+        """为旧版本留下的已生效更正单补建“当次答案编号”快照。
+
+        旧库的 ``correction_answer`` 为空、但 ``answer.born_correction_id``
+        一直有记录：更正中拆拼/调序新建的答案都带着出生更正单 id，
+        原样保留的答案则可从旧 plan_json 的 assignments 里拿到原编号。
+        即使这些答案后来又被作废或用同样块重新拼出新答案，
+        ``born_correction_id`` 仍唯一锁定“当次生效时”的那一个身份。
+        """
+        tables = {
+            r["name"]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "correction_answer" not in tables or "correction" not in tables:
+            return
+        existing = {
+            r[0]
+            for r in conn.execute(
+                "SELECT DISTINCT correction_id FROM correction_answer"
+            ).fetchall()
+        }
+        rows = conn.execute(
+            "SELECT id, plan_json FROM correction WHERE status='applied' ORDER BY id"
+        ).fetchall()
+        ts = conn.execute("SELECT CURRENT_TIMESTAMP AS t").fetchone()["t"]
+        for row in rows:
+            cid = row["id"]
+            if cid in existing:
+                continue
+            plan = json.loads(row["plan_json"]) if row["plan_json"] else None
+            items = (plan or {}).get("assignments") or []
+            # 当次更正新建的答案：出生登记不可变，后续作废/重拼不影响匹配
+            born_rows = conn.execute(
+                "SELECT id, seq_key, current_paper_no FROM answer "
+                "WHERE born_correction_id=?",
+                (cid,),
+            ).fetchall()
+            born_by_key = {r["seq_key"]: r for r in born_rows}
+            for pos, item in enumerate(items):
+                key = _seq_key_of(item.get("blocks") or [])
+                answer_id = item.get("answer_id")
+                if not answer_id and item.get("blocks"):
+                    born = born_by_key.get(key)
+                    if born is not None:
+                        answer_id = born["id"]
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO correction_answer
+                        (correction_id, paper_no, position, answer_id,
+                         seq_key, disposition, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cid,
+                        item.get("paper_no"),
+                        pos,
+                        answer_id,
+                        key,
+                        item.get("disposition", "unknown"),
+                        ts,
+                    ),
+                )
 
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:

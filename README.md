@@ -18,6 +18,20 @@
 | 调序 | `needs_grading` + `reason=reordered` | 作废，必须重评 |
 | 先拆/调序，后来又拼回最初的原样 | 仍然是**新答案身份** `needs_grading` | 旧领题号/评分不会复活，必须重新领取评分 |
 
+更正单上的**答案编号（`answer_id`）规则**：
+
+- 更正**生效**（直接生效或暂存单 apply）的响应里，每份卷都给出当次生效时的编号：
+  拆拼/调序**新生成**的答案返回其实际编号；**原样保留**（含换卷）的答案沿用原编号；
+  **空卷**没有答题块，编号为 `null`。
+- 只核对（`/corrections/verify`）或暂存（`mode=stage`）时答案尚未生成，
+  `needs_grading` 项的编号保持 `null`，不预填。
+- 生效时编号同步固化到 `correction_answer` 快照表；之后答案换卷、作废，
+  或用同样的块重新拼出新答案，**旧更正单（详情与列表）仍指向当次生效的那一个答案**。
+- 已生效的暂存单重复调用 apply 是幂等的，返回与首次生效完全一致的编号。
+- 旧版本 SQLite 数据卷可直接沿用：启动迁移会按 `answer.born_correction_id`
+  为历史已生效单补建快照，找回当次编号。
+- 教务员可凭单上的 `answer_id` 调 `POST /claims` 指定领取对应新答案安排重评。
+
 其它业务规则：
 
 - 服务范围固定为**同一题**（响应中带 `question_id="Q1"`，顶部可设置题目标题/满分）。
@@ -72,13 +86,13 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 # 打开 http://127.0.0.1:8000/docs
 ```
 
-跑单元/集成测试（36 个用例，含并发与回滚）：
+跑单元/集成测试（41 个用例，含并发、回滚与当次答案编号保全）：
 
 ```bash
 python -m pytest tests/ -q
 ```
 
-对一个已经跑起来的服务做 70 项端到端 HTTP 冒烟（仅用标准库）：
+对一个已经跑起来的服务做 88 项端到端 HTTP 冒烟（仅用标准库）：
 
 ```bash
 python scripts/smoke.py                 # 默认 http://127.0.0.1:8000
@@ -149,6 +163,12 @@ CID=$(curl -X POST $B/corrections -H 'Content-Type: application/json' -d '{
 curl -X POST $B/corrections/$CID/apply
 curl -X POST $B/claims/1/score -H 'Content-Type: application/json' -d '{"score":90}'
 # -> 409 CLAIM_VOID（P9 被拆，旧领题号作废）
+
+# 9. 生效响应 / 更正单详情里拿到拆拼新答案的 answer_id，按编号安排重评
+curl $B/corrections/$CID          # plan.assignments[].answer_id = 当次编号
+# 指定 answer_id 领取（响应仍不含卷号），再凭新 claim_no 交分
+AID=$(curl $B/corrections/$CID | python3 -c 'import sys,json;print(json.load(sys.stdin)["plan"]["assignments"][0]["answer_id"])')
+curl -X POST $B/claims -H 'Content-Type: application/json' -d "{\"teacher_id\":\"T008\",\"answer_id\":\"$AID\"}"
 ```
 
 ---
@@ -170,8 +190,8 @@ curl -X POST $B/claims/1/score -H 'Content-Type: application/json' -d '{"score":
 | `POST /claims/{claim_no}/score`（也支持 PUT、`POST /scores`） | 凭领题号交分/改分 |
 | `POST /claims/{claim_no}/release` | 未交分领取释放回池 |
 | `POST /corrections/verify` | 只核对并返回继承/作废方案，不生效 |
-| `POST /corrections` | 提交整批更正：`mode=apply`（默认）/ `stage` / `verify` |
-| `GET /corrections` / `GET /corrections/{id}` | 更正单列表 / 详情方案 |
+| `POST /corrections` | 提交整批更正：`mode=apply`（默认）/ `stage` / `verify`；生效响应含当次答案编号 |
+| `GET /corrections` / `GET /corrections/{id}` | 更正单列表 / 详情方案（已生效单含 `effective_answers` 当次编号快照） |
 | `POST /corrections/{id}/apply` / `.../cancel` | 暂存单生效（幂等）/ 取消 |
 | `POST /admin/seed-demo` / `POST /admin/reset?confirm=true` | 演示数据 / 清空自测数据 |
 
@@ -208,10 +228,10 @@ SQLite 写锁与 `busy_timeout` 也保证多连接/多线程下的原子性（�
 app/
   main.py       # FastAPI 路由与异常处理
   service.py    # 领域逻辑：答案身份、继承/作废、更正事务、交分
-  db.py         # SQLite 连接、schema、串行写事务、轻量迁移
+  db.py         # SQLite 连接、schema、串行写事务、轻量迁移（含历史更正单快照补建）
   schemas.py    # Pydantic 模型与宽松入参兼容
-tests/          # 36 个 pytest 用例（规则/回滚/暂存/并发）
-scripts/smoke.py# 70 项标准库端到端冒烟
+tests/          # 41 个 pytest 用例（规则/回滚/暂存/并发/当次答案编号与旧单回查）
+scripts/smoke.py# 88 项标准库端到端冒烟
 Dockerfile
 docker-compose.yml
 requirements.txt / requirements-dev.txt

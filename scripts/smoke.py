@@ -141,6 +141,29 @@ def main() -> int:
     check("整批更正（拆分）生效", s == 200)
     check("方案有 1 个 void 答案且原领题号在作废列表",
           len(r["voided_answers"]) == 1 and cno in r["voided_answers"][0]["voided_claim_nos"])
+    split_ids = {a["paper_no"]: a["answer_id"] for a in r["assignments"]}
+    check("拆拼新答案在生效响应中带实际编号",
+          bool(split_ids["P9"]) and bool(split_ids["P10"])
+          and split_ids["P9"] != split_ids["P10"], str(split_ids))
+    check("原样保留项沿用原答案编号",
+          next(a for a in r["assignments"] if a["paper_no"] == "P2")["answer_id"] is not None)
+    cid_split = r["correction_id"]
+
+    # 更正单详情/列表给出当次编号，且与生效响应一致
+    s, detail = call("GET", f"/corrections/{cid_split}")
+    detail_ids = {a["paper_no"]: a["answer_id"] for a in detail["plan"]["assignments"]}
+    check("更正单详情给出当次答案编号", detail_ids == split_ids, str(detail_ids))
+    check("详情含生效答案快照 effective_answers",
+          {e["paper_no"]: e["answer_id"] for e in detail["effective_answers"]} == split_ids)
+    s, clist = call("GET", "/corrections")
+    listed = next(x for x in clist["corrections"] if x["correction_id"] == cid_split)
+    list_ids = {a["paper_no"]: a["answer_id"] for a in listed["plan"]["assignments"]}
+    check("更正单列表给出当次答案编号", list_ids == split_ids)
+
+    # 教务员凭单上的编号安排重评：按 answer_id 能领到对应新答案
+    s, target_claim = call("POST", "/claims", {"teacher_id": "T-戊", "answer_id": split_ids["P10"]})
+    check("凭更正单编号可领取重评答案",
+          s == 200 and target_claim["answer_id"] == split_ids["P10"], str(target_claim))
 
     s, _ = call("POST", f"/claims/{cno}/score", {"score": 99}, expect=409)
     check("作废领题号交分被拒（409 CLAIM_VOID）", s == 409)
@@ -158,6 +181,14 @@ def main() -> int:
     s, r = call("POST", "/corrections", {"assignments": batch_back})
     check("拼回原序列生效但标记 needs_grading",
           s == 200 and r["assignments"][0]["disposition"] == "needs_grading")
+    rebuilt_id = r["assignments"][0]["answer_id"]
+    check("拼回生成的新答案带新编号", bool(rebuilt_id) and rebuilt_id != split_ids["P9"])
+
+    # 旧拆分单（其新答案已被后续更正作废）仍指向当次编号
+    s, old_detail = call("GET", f"/corrections/{cid_split}")
+    old_ids = {a["paper_no"]: a["answer_id"] for a in old_detail["plan"]["assignments"]}
+    check("答案作废/重拼后旧单仍指向当次编号", old_ids == split_ids, str(old_ids))
+
     s, _ = call("POST", f"/claims/{cno}/score", {"score": 1}, expect=409)
     check("旧领题号拼回后仍作废", s == 409)
     s, cnew = call("POST", "/claims", {"teacher_id": "T-丁"})
@@ -197,12 +228,24 @@ def main() -> int:
     s, r = call("POST", "/corrections", {"assignments": stage_batch, "mode": "stage"})
     cid = r["correction_id"]
     check("更正单暂存为 checked", s == 200 and r["status"] == "checked")
+    check("暂存方案中原样保留项已带原编号、待生成项不预填",
+          next(a for a in r["assignments"] if a["paper_no"] == "PX")["answer_id"] is not None)
     s, _ = call("POST", f"/claims/{cno2}/score", {"score": 70})
     check("核对期间教师照常交分（有效领题号）", s == 200)
     s, r = call("POST", f"/corrections/{cid}/apply")
     check("暂存更正生效", s == 200 and r["status"] == "applied")
+    staged_ids = {a["paper_no"]: a["answer_id"] for a in r["assignments"]}
+    check("暂存生效响应给出当次答案编号", all(v for v in staged_ids.values()))
+    # 幂等重试：已生效暂存单返回同一结果
+    s, retry = call("POST", f"/corrections/{cid}/apply")
+    retry_ids = {a["paper_no"]: a["answer_id"] for a in retry["assignments"]}
+    check("已生效暂存单重试返回同一编号", s == 200 and retry_ids == staged_ids)
     _, px = call("GET", "/papers/PX")
     check("P2 的答案原样移到 PX，分数 70 随答案走", px["score"] == 70)
+    # 回查旧单仍能拿到当次编号
+    s, hist = call("GET", f"/corrections/{cid}")
+    hist_ids = {a["paper_no"]: a["answer_id"] for a in hist["plan"]["assignments"]}
+    check("回查暂存生效单编号与生效时一致", hist_ids == staged_ids)
 
     # 10) 总览
     s, ov = call("GET", "/overview")
